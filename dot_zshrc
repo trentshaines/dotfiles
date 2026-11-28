@@ -12,6 +12,7 @@ eval "$(starship init zsh)"
 
 alias ez='v ~/.zshrc'
 alias sz='source ~/.zshrc'
+alias agyd='agy --dangerously-skip-permissions'
 alias clauded='claude --dangerously-skip-permissions'
 
 # brew
