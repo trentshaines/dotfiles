@@ -1,0 +1,50 @@
+#!/bin/sh
+set -eu
+
+# Manage only the Codex subagent concurrency setting. The rest of config.toml,
+# including machine-local credentials, remains outside chezmoi's source state.
+awk '
+function emit_limit() {
+    if (!saw_limit) {
+        print "max_concurrent_threads_per_session = 8"
+        saw_limit = 1
+    }
+}
+
+/^\[agents\][[:space:]]*$/ {
+    in_agents = 1
+    saw_agents = 1
+    saw_limit = 0
+    print
+    next
+}
+
+/^\[[^]]+\][[:space:]]*$/ {
+    if (in_agents) {
+        emit_limit()
+        in_agents = 0
+    }
+    print
+    next
+}
+
+in_agents && /^[[:space:]]*(max_concurrent_threads_per_session|max_threads)[[:space:]]*=/ {
+    if (!saw_limit) {
+        print "max_concurrent_threads_per_session = 8"
+        saw_limit = 1
+    }
+    next
+}
+
+{ print }
+
+END {
+    if (in_agents) {
+        emit_limit()
+    } else if (!saw_agents) {
+        if (NR > 0) print ""
+        print "[agents]"
+        print "max_concurrent_threads_per_session = 8"
+    }
+}
+'

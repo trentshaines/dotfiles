@@ -16,7 +16,6 @@ Library/Application Support/espanso/match/local.yml
 .codex/orgs.txt
 .codex/automations/*/memory.md
 .codex/automations/.run-jitter-salt
-.codex/config.toml
 .codex/auth.json
 .codex/history.jsonl
 .codex/session_index.jsonl
