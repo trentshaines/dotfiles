@@ -187,9 +187,56 @@ class StateTests(unittest.TestCase):
             d = Path(temp)
             entry = dict(pane='one:1.1', pane_id='%5', cwd='/same', session_id=A)
             s.atomic_json(d / 'assistant-restore-pending.json', dict(server_pid='123', sessions=[entry]))
-            with patch.object(s, 'collect_codex', return_value=[]), patch.object(s, 'processes', return_value={}), patch.object(s, 'session_exists', return_value=True), patch.object(s, 'tmux', return_value='123'):
+            with patch.object(s, 'collect_codex', return_value=[]), patch.object(s, 'collect_agy', return_value=[]), patch.object(s, 'processes', return_value={}), patch.object(s, 'session_exists', return_value=True), patch.object(s, 'tmux', return_value='123'):
                 self.assertEqual(s.save_entries(d, {'one:1.1': dict(pane_id='%5', cwd='/same')}), [entry])
                 self.assertEqual(s.save_entries(d, {'one:1.1': dict(pane_id='%6', cwd='/same')}), [])
+    def test_agy_matcher_skips_services_and_print_mode(self):
+        self.assertEqual(s.agy_args('/opt/x/antigravity --dangerously-skip-permissions'), ['--dangerously-skip-permissions'])
+        self.assertEqual(s.agy_args('agy'), [])
+        for cmd in ('antigravity acp', 'agy mcp list', 'antigravity -p hi', 'agy --print=hi', 'agy remote-control start', 'claude'):
+            self.assertIsNone(s.agy_args(cmd), cmd)
+
+    def test_agy_options_drop_resume_and_prompt(self):
+        words = ['--dangerously-skip-permissions', '--conversation=' + B, '-r', A, '--model', 'x y',
+                 '--effort=high', '-i', 'do stuff', '--continue', '--dangerously-skip-permissions']
+        self.assertEqual(s.agy_options(words), ['--dangerously-skip-permissions', '--model', 'x y', '--effort=high'])
+
+    def test_agy_identity_from_open_presence_lock_only(self):
+        out = ('p100\nn/h/.gemini/antigravity-cli/presence/' + A + '.lock\n'
+               'p200\nn/h/.gemini/antigravity-cli/conversations/' + B + '.db\n'
+               'p300\nn/h/.gemini/antigravity-cli/presence/' + A + '.lock\nn/h/.gemini/antigravity-cli/presence/' + B + '.lock\n')
+        with patch.object(s, 'run', return_value=out):
+            self.assertEqual(s.open_agy_sessions([100, 200, 300]), {100: A})
+
+    def test_agy_collect_skips_unpersisted_and_keeps_flags(self):
+        panes = {n: dict(pane=n, pid=pid, cwd='/w', title=n) for n, pid in [('a:1.1', 10), ('a:1.2', 20)]}
+        procs = {10: (0, 'bash /opt/agy'), 11: (10, '/c/antigravity --dangerously-skip-permissions --conversation=' + A),
+                 20: (0, '/c/antigravity')}
+        errors = []
+        with patch.object(s, 'open_agy_sessions', return_value={11: A, 20: B}), patch.object(s, 'agy_exists', side_effect=lambda sid: sid == A):
+            entries = s.collect_agy(panes, procs, errors)
+        self.assertEqual([(e['pane'], e['session_id'], e['argv']) for e in entries], [('a:1.1', A, ['--dangerously-skip-permissions'])])
+        self.assertEqual(len(errors), 1)
+
+    def test_agy_occupied_pane_receives_no_keys(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with patch.object(s, 'panes', return_value={'one:1.1': dict(pid=101, command='fish')}), patch.object(s, 'processes', return_value={101: (0, 'fish'), 102: (101, '/c/antigravity')}), patch.object(s, 'tmux') as tmux:
+                s.restore(Path(temp), {'sessions': [dict(tool='antigravity', session_id=A, pane='one:1.1', cwd=temp)]})
+                tmux.assert_not_called()
+
+    def test_agy_restore_sends_exact_conversation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pane = dict(pid=101, command='fish', pane_id='%9')
+            calls = []
+            with patch.object(s, 'panes', return_value={'one:1.1': pane}), patch.object(s, 'processes', return_value={101: (0, 'fish'), 102: (101, '/c/antigravity')}), \
+                    patch.object(s, 'open_agy_sessions', return_value={102: A}), patch.object(s, 'tmux', side_effect=lambda *a: calls.append(a)):
+                procs = iter([{101: (0, 'fish')}] + [{101: (0, 'fish'), 102: (101, '/c/antigravity')}] * 50)
+                with patch.object(s, 'processes', side_effect=lambda: next(procs)):
+                    s.restore(Path(temp), {'sessions': [dict(tool='antigravity', session_id=A, pane='one:1.1', cwd=temp,
+                                                             argv=['--dangerously-skip-permissions'])]})
+            typed = [c[-1] for c in calls if c[:2] == ('send-keys', '-l')][0]
+            self.assertTrue(typed.endswith('agy --dangerously-skip-permissions --conversation=' + A), typed)
+
     @unittest.skipUnless(shutil.which('tmux') and shutil.which('lsof') and shutil.which('cc'), 'requires tmux, lsof and a C compiler')
     def test_real_tmux_restart_restores_two_fresh_sessions_in_same_cwd(self):
         # Dedicated server and fake Codex processes: no user panes or API calls.

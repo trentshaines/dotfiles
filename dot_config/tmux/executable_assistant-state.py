@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Snapshot-bound Codex restore. Other assistants retain the TPM plugin adapter."""
+"""Snapshot-bound Codex and Antigravity restore. Other assistants retain the TPM plugin adapter."""
 import argparse
 import fcntl
 import json
@@ -197,6 +197,105 @@ def collect_codex(current, procs, errors=None):
     return entries
 
 
+AGY_HOME = HOME / '.gemini/antigravity-cli'
+# Non-interactive entry points: never treat these as a resumable TUI.
+AGY_SUBCOMMANDS = {'acp', 'agent', 'agents', 'changelog', 'conversations', 'help', 'install',
+                   'mcp', 'mic-serve', 'models', 'plugin', 'plugins', 'remote-control', 'update'}
+AGY_PRINT = {'-p', '--print', '--prompt'}
+
+
+def agy_args(command):
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if not words or Path(words[0]).name not in ('antigravity', 'agy'):
+        return None
+    rest = words[1:]
+    if any(w.split('=', 1)[0] in AGY_PRINT for w in rest):
+        return None
+    if rest and rest[0] in AGY_SUBCOMMANDS:
+        return None
+    return rest
+
+
+def agy_options(words):
+    """Launch flags only: no conversation ID, --continue, or initial prompt replay."""
+    boolean = {'--dangerously-skip-permissions', '--sandbox'}
+    valued = {'--model', '--effort', '--mode', '--agent', '--add-dir', '--project', '--settings'}
+    result = []
+    i = 0
+    while i < len(words):
+        word = words[i]
+        key = word.split('=', 1)[0]
+        if word in boolean:
+            if word not in result:
+                result.append(word)
+        elif key in valued and '=' in word:
+            result.append(word)
+        elif word in valued and i + 1 < len(words):
+            result.extend(words[i:i + 2])
+            i += 1
+        elif key in ('--conversation', '--resume', '-r', '--prompt-interactive', '-i') and '=' not in word:
+            i += 1  # skip its value
+        i += 1
+    return result
+
+
+def open_agy_sessions(pids):
+    """Exact PID→conversation via the presence lock each live TUI holds open.
+
+    Lock files persist after exit, so only open descriptors count. A TUI that
+    has not started a conversation holds no lock and is not resumable.
+    """
+    if not pids:
+        return {}
+    output = run('lsof', '-nP', '-p', ','.join(map(str, pids)), '-Fn', check=False)
+    locks, pid = {}, None
+    for line in output.splitlines():
+        if line.startswith('p') and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith('n') and pid is not None:
+            match = re.search(r'/antigravity-cli/presence/(' + UUID + r')\.lock$', line[1:])
+            if match:
+                locks.setdefault(pid, set()).add(match[1])
+    return {pid: next(iter(ids)) for pid, ids in locks.items() if len(ids) == 1}
+
+
+def agy_exists(sid):
+    return (AGY_HOME / 'conversations' / f'{sid}.db').exists()
+
+
+def collect_agy(current, procs, errors):
+    candidates = {}
+    for target, pane in current.items():
+        candidates[target] = [(pid, agy_args(procs[pid][1]))
+                              for pid in descendants(pane['pid'], procs)
+                              if pid in procs and agy_args(procs[pid][1]) is not None]
+    exact = open_agy_sessions([pid for group in candidates.values() for pid, _ in group])
+    entries = []
+    for target, group in candidates.items():
+        if not group:
+            continue
+        matches = {exact[pid] for pid, _ in group if pid in exact}
+        if len(matches) != 1:
+            errors.append(f'{target}: no single live Antigravity conversation; skipping')
+            continue
+        sid = matches.pop()
+        if not agy_exists(sid):
+            errors.append(f'{target}: Antigravity conversation {sid} not persisted; skipping')
+            continue
+        pid, options = next((pid, words) for pid, words in reversed(group) if exact.get(pid) == sid)
+        entry = {k: current[target][k] for k in ('pane', 'cwd', 'title')}
+        entry.update(tool='antigravity', session_id=sid, pid=pid, argv=agy_options(options))
+        entries.append(entry)
+    return entries
+
+
+def persisted_entry(entry):
+    return agy_exists(entry['session_id']) if entry.get('tool') == 'antigravity' else session_exists(entry['session_id'])
+
+
 def plugin_save():
     script = PLUGIN / 'save-assistant-sessions.sh'
     if not script.exists():
@@ -275,8 +374,9 @@ def session_exists(sid):
 
 def save_entries(directory, current):
     errors = []
-    entries = collect_codex(current, processes(), errors)
-    persisted = []
+    procs = processes()
+    entries = collect_codex(current, procs, errors)
+    persisted = list(collect_agy(current, procs, errors))
     for entry in entries:
         if session_exists(entry['session_id']):
             persisted.append(entry)
@@ -294,7 +394,7 @@ def save_entries(directory, current):
                     and state.get('server_pid') == server
                     and entry.get('pane_id') == pane['pane_id']
                     and pane['cwd'] == entry['cwd']
-                    and session_exists(entry['session_id'])):
+                    and persisted_entry(entry)):
                 persisted.append(entry)
     for error in errors:
         log(directory, error)
@@ -306,7 +406,7 @@ def bind_layout(directory, layout):
 
     This survives sidecar failure or interruption of the slower post-save hook.
     """
-    entries = {e['pane']: e for e in save_entries(directory, panes())}
+    entries = {e['pane']: e for e in save_entries(directory, panes()) if e.get('tool', 'codex') == 'codex'}
     lines = []
     bound = 0
     discarded = 0
@@ -388,6 +488,15 @@ def load_state(directory):
     return dict(sessions=entries)
 
 
+# Tools restored here with verified ownership. Everything else goes to the plugin.
+EXACT = ('codex', 'antigravity')
+
+
+def exact_resolvers(tool):
+    """(process matcher, PID→ID resolver), looked up at call time."""
+    return (agy_args, open_agy_sessions) if tool == 'antigravity' else (codex_args, open_sessions)
+
+
 class RestoreIncomplete(RuntimeError):
     def __init__(self, entries):
         self.entries = entries
@@ -405,8 +514,9 @@ def restore(directory, state, dry_run=False):
     seen = set()
     failed = []
     for entry in state['sessions']:
-        if entry['tool'] != 'codex':
+        if entry['tool'] not in EXACT:
             continue
+        match_args, open_ids = exact_resolvers(entry['tool'])
         sid, target = entry['session_id'], entry['pane']
         if not re.fullmatch(UUID, sid) or target in seen:
             raise RuntimeError('invalid or duplicate restore record')
@@ -420,14 +530,20 @@ def restore(directory, state, dry_run=False):
         tree = list(descendants(pane['pid'], procs))
         # Both foreground and process-tree guards. Never type into a live assistant.
         if pane['command'].lstrip('-') not in SHELLS or any(
-                codex_args(procs[p][1]) is not None for p in tree if p in procs):
+                codex_args(procs[p][1]) is not None or agy_args(procs[p][1]) is not None
+                for p in tree if p in procs):
             log(directory, f'skip occupied pane {target}')
             continue
         if not Path(entry['cwd']).is_dir():
             log(directory, f'skip missing cwd for {target}: {entry["cwd"]}')
             continue
-        options = resume_options(entry.get('argv', shlex.split(entry.get('cli_args', ''))))
-        command = 'cd ' + shlex.quote(entry['cwd']) + ' && bash ' + shlex.quote(str(LAUNCHER)) + ' ' + shlex.join(options + ['-c', 'check_for_update_on_startup=false', 'resume', sid])
+        if entry['tool'] == 'antigravity':
+            # The Homebrew `agy` wrapper disables auto-update for this launch.
+            command = 'cd ' + shlex.quote(entry['cwd']) + ' && ' + shlex.join(
+                ['agy', *agy_options(entry.get('argv', [])), f'--conversation={sid}'])
+        else:
+            options = resume_options(entry.get('argv', shlex.split(entry.get('cli_args', ''))))
+            command = 'cd ' + shlex.quote(entry['cwd']) + ' && bash ' + shlex.quote(str(LAUNCHER)) + ' ' + shlex.join(options + ['-c', 'check_for_update_on_startup=false', 'resume', sid])
         if dry_run:
             log(directory, f'would restore {target}: {sid}')
             continue
@@ -439,8 +555,8 @@ def restore(directory, state, dry_run=False):
         while time.monotonic() < deadline:
             procs = processes()
             pids = [p for p in descendants(pane['pid'], procs)
-                    if p in procs and codex_args(procs[p][1]) is not None]
-            if sid in open_sessions(pids).values():
+                    if p in procs and match_args(procs[p][1]) is not None]
+            if sid in open_ids(pids).values():
                 if entry.get('title'):
                     tmux('select-pane', '-t', pane['pane_id'], '-T', entry['title'])
                 log(directory, f'verified {target}: {sid}')
@@ -451,7 +567,7 @@ def restore(directory, state, dry_run=False):
             log(directory, f'{target}: resume did not acquire expected session {sid}; inspect pane')
     others = []
     for entry in state['sessions']:
-        if entry['tool'] == 'codex':
+        if entry['tool'] in EXACT:
             continue
         if entry['tool'] == 'claude' and not re.fullmatch(UUID, entry.get('session_id', '')):
             # Older snapshots captured flags such as --dangerously-skip-permissions as IDs.
@@ -494,7 +610,10 @@ def main():
         elif args.action == 'save':
             save(directory)
         elif args.action == 'inspect':
-            print(json.dumps(collect_codex(panes(), processes()), indent=2))
+            current, procs, errors = panes(), processes(), []
+            print(json.dumps(collect_codex(current, procs, errors) + collect_agy(current, procs, errors), indent=2))
+            for error in errors:
+                print(error, file=sys.stderr)
         else:
             state = json.loads(args.state.read_text()) if args.state else load_state(directory)
             pending = directory / 'assistant-restore-pending.json'

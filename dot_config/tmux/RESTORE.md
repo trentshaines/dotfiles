@@ -43,6 +43,15 @@ for the same server and pane, and only if Codex actually persisted the thread.
 Unresolved processes are logged individually; other panes still get saved.
 Empty TUIs with no persisted conversation are not resumable and are excluded.
 
+Antigravity CLI (`agy`) identity comes from the presence lock its process
+holds open, `~/.gemini/antigravity-cli/presence/<uuid>.lock`. Lock files stay on
+disk after exit, so only open descriptors (lsof) count. A TUI that has not
+started a conversation holds no lock and is skipped, as is any ID without
+`conversations/<uuid>.db`. Restore types `agy <launch flags> --conversation=<uuid>`
+(the Homebrew wrapper disables auto-update) and verifies the lock is reacquired.
+Kept flags: --dangerously-skip-permissions, --sandbox, --model, --effort, --mode,
+--agent, --add-dir, --project, --settings. Print mode and subcommands are ignored.
+
 Claude session IDs come from Claude Code's own registry,
 `~/.claude/sessions/<pid>.json`. The plugin's hook files live in `$TMPDIR`,
 which macOS purges, and its fallback can capture `--resume --flag` as an ID.
@@ -58,7 +67,7 @@ hook then read that partial snapshot. Manual saves (prefix + Ctrl-s) bypass the
 guard. `.tmux.conf` sources `window-names.conf`, so reloading the
 configuration no longer replaces the pin-aware branch hooks.
 
-Inspect live, exact Codex assignments:
+Inspect live, exact Codex and Antigravity assignments:
 
 ```sh
 bash ~/.config/tmux/assistant-state.sh inspect
