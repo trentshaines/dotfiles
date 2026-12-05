@@ -1,4 +1,68 @@
 #!/bin/bash
 # Copy stdin to the system clipboard via OSC 52 (works over SSH/mosh).
-# Usage from tmux: copy-pipe '~/.config/tmux/osc52-copy > #{pane_tty}'
-printf '\033]52;c;%s\a' "$(base64 | tr -d '\n')"
+# Usage from tmux:
+#   copy-pipe-and-cancel '~/.config/tmux/osc52-copy > #{pane_tty}'
+#   copy-pipe-and-cancel '~/.config/tmux/osc52-copy --join > #{pane_tty}'
+#   copy-pipe-and-cancel '~/.config/tmux/osc52-copy --unwrap > #{pane_tty}'
+#
+# Modes:
+#   (default)  Copy stdin verbatim.
+#   --join     Unwrap TUI-wrapped prose/commands: strip per-line margin indent,
+#              join single line breaks with a space, preserve blank-line paragraphs.
+#   --unwrap   Unwrap wrapped URLs/paths/tokens: strip per-line margin whitespace
+#              and remove all newlines with no space inserted.
+
+set -euo pipefail
+
+mode="${1:-raw}"
+
+transform() {
+  case "$mode" in
+    raw)
+      cat
+      ;;
+    --join)
+      awk '
+        {
+          gsub(/\r$/, "")
+          sub(/^[ \t]+/, "")
+          sub(/[ \t]+$/, "")
+          if ($0 == "") {
+            if (para != "") {
+              out = (out == "" ? para : out "\n\n" para)
+              para = ""
+            }
+          } else {
+            para = (para == "" ? $0 : para " " $0)
+          }
+        }
+        END {
+          if (para != "") {
+            out = (out == "" ? para : out "\n\n" para)
+          }
+          printf "%s", out
+        }
+      '
+      ;;
+    --unwrap)
+      awk '
+        {
+          gsub(/\r$/, "")
+          sub(/^[ \t]+/, "")
+          sub(/[ \t]+$/, "")
+          out = out $0
+        }
+        END {
+          printf "%s", out
+        }
+      '
+      ;;
+    *)
+      echo "osc52-copy: unknown mode: $mode" >&2
+      exit 2
+      ;;
+  esac
+}
+
+encoded="$(transform | base64 | tr -d '\r\n')"
+printf '\033]52;c;%s\a' "$encoded"
