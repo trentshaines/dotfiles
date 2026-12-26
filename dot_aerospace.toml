@@ -70,10 +70,7 @@ run = 'move-node-to-workspace E'
 
 # A: Browser
 [[on-window-detected]]
-if.app-id = 'company.thebrowser.Browser'
-run = 'move-node-to-workspace A'
-[[on-window-detected]]
-if.app-id = 'company.thebrowser.dia'
+if.app-id = 'app.zen-browser.zen'
 run = 'move-node-to-workspace A'
 
 # S: Messaging
