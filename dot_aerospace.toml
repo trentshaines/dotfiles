@@ -72,6 +72,9 @@ run = 'move-node-to-workspace E'
 [[on-window-detected]]
 if.app-id = 'company.thebrowser.Browser'
 run = 'move-node-to-workspace A'
+[[on-window-detected]]
+if.app-id = 'company.thebrowser.dia'
+run = 'move-node-to-workspace A'
 
 # S: Messaging
 [[on-window-detected]]
